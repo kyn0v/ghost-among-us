@@ -1,0 +1,91 @@
+name: Deploy Server to Aliyun
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'server/**'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-server-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy-server:
+    runs-on: ubuntu-latest
+    env:
+      ALIYUN_HOST: ${{ secrets.ALIYUN_HOST }}
+      ALIYUN_USER: ${{ secrets.ALIYUN_USER }}
+      ALIYUN_PORT: ${{ secrets.ALIYUN_PORT }}
+      ALIYUN_SERVER_PATH: /opt/ghost-among-us/server
+      ALIYUN_SSH_PRIVATE_KEY: ${{ secrets.ALIYUN_SSH_PRIVATE_KEY }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+
+      - name: Validate required secrets
+        run: |
+          set -euo pipefail
+          missing=0
+          for key in ALIYUN_HOST ALIYUN_USER ALIYUN_SSH_PRIVATE_KEY; do
+            if [ -z "${!key:-}" ]; then
+              echo "::error::Missing required secret: $key"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then exit 1; fi
+
+      - name: Install & build server
+        run: |
+          npm ci --prefix server
+          npm run --prefix server build
+
+      - name: Configure SSH
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$ALIYUN_SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -p "${ALIYUN_PORT:-22}" "$ALIYUN_HOST" >> ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Sync artifacts to server
+        run: |
+          set -euo pipefail
+          rsync -az --delete -e "ssh -p ${ALIYUN_PORT:-22}" \
+            server/dist/ \
+            "${ALIYUN_USER}@${ALIYUN_HOST}:${ALIYUN_SERVER_PATH}/dist/"
+          scp -P "${ALIYUN_PORT:-22}" \
+            server/package.json \
+            server/package-lock.json \
+            "${ALIYUN_USER}@${ALIYUN_HOST}:${ALIYUN_SERVER_PATH}/"
+
+      - name: Install prod deps and restart PM2
+        run: |
+          set -euo pipefail
+          ssh -p "${ALIYUN_PORT:-22}" "${ALIYUN_USER}@${ALIYUN_HOST}" \
+            "set -euo pipefail; \
+            cd /opt/ghost-among-us/server; \
+            npm install --omit=dev --no-audit --no-fund; \
+            pm2 restart ghost-api --update-env; \
+            for i in 1 2 3 4 5; do \
+              if curl -fsS --max-time 10 http://127.0.0.1:3001/api/health >/dev/null 2>&1; then \
+                echo 'Health check passed'; \
+                exit 0; \
+              fi; \
+              sleep 2; \
+            done; \
+            echo 'Health check failed after retries' >&2; \
+            pm2 logs ghost-api --lines 80 --nostream || true; \
+            exit 1"

@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.db
+*.db-shm
+*.db-wal
+server/data/
+.env
+.env.local
+
+# Local agent/tooling config (not part of the project)
+.github/agents/
